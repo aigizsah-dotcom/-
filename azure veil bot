@@ -1,0 +1,533 @@
+import asyncio
+import html
+import logging
+import random
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+# ================= НАСТРОЙКИ =================
+BOT_TOKEN = "9173064082:AAGoHOtmD3_OAeXI-RRhH120nU-JzMDHuFU"
+GAME_CHAT_ID = 5750418538  # Если это группа, ID обычно начинается с минуса (например, -100...)
+ADMIN_IDS = []  # Дополнительные ID админов вручную, например: [123456789]
+ANSWER_TIMEOUT_SECONDS = 120  # 2 минуты на ответ
+# =============================================
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(
+    token=BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+)
+dp = Dispatcher()
+
+
+@dataclass
+class Player:
+    user_id: int
+    name: str
+    username: Optional[str] = None
+
+    def display(self) -> str:
+        safe_name = html.escape(self.name)
+        return f"{safe_name} (@{self.username})" if self.username else safe_name
+
+
+@dataclass
+class RoundRecord:
+    round_num: int
+    question: str
+    eliminated: List[str] = field(default_factory=list)
+
+
+@dataclass
+class GameState:
+    status: str = "IDLE"
+    host_id: Optional[int] = None
+    players: Dict[int, Player] = field(default_factory=dict)
+    groom_id: Optional[int] = None
+    active_brides: Dict[int, int] = field(default_factory=dict)  # {номер_невесты: user_id}
+    current_question: str = ""
+    answers: Dict[int, str] = field(default_factory=dict)  # {номер_невесты: текст_ответа}
+    history: List[RoundRecord] = field(default_factory=list)
+    round_num: int = 0
+    timer_task: Optional[asyncio.Task] = None
+
+    def reset(self):
+        if self.timer_task and not self.timer_task.done():
+            self.timer_task.cancel()
+        self.status = "IDLE"
+        self.host_id = None
+        self.players.clear()
+        self.groom_id = None
+        self.active_brides.clear()
+        self.current_question = ""
+        self.answers.clear()
+        self.history.clear()
+        self.round_num = 0
+        self.timer_task = None
+
+    def get_bride_number(self, user_id: int) -> Optional[int]:
+        for num, uid in self.active_brides.items():
+            if uid == user_id:
+                return num
+        return None
+
+    def add_elimination_record(self, bride_num: int, player: Player, answer_text: str):
+        if not self.history or self.history[-1].round_num != self.round_num:
+            self.history.append(
+                RoundRecord(
+                    round_num=self.round_num,
+                    question=html.escape(self.current_question),
+                )
+            )
+        entry = f"Невеста {bride_num} ({player.display()}) — {html.escape(answer_text)}"
+        self.history[-1].eliminated.append(entry)
+
+
+game = GameState()
+
+
+async def safe_send(chat_id: int, text: str, reply_markup=None):
+    try:
+        await bot.send_message(chat_id, text, reply_markup=reply_markup)
+    except Exception as e:
+        logging.warning(f"Не удалось отправить сообщение в {chat_id}: {e}")
+
+
+async def is_admin(user_id: int) -> bool:
+    if user_id in ADMIN_IDS:
+        return True
+    try:
+        member = await bot.get_chat_member(GAME_CHAT_ID, user_id)
+        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+    except Exception as e:
+        logging.warning(f"Ошибка проверки прав администратора для {user_id}: {e}")
+        return False
+
+
+# ================= КОМАНДЫ ВЕДУЩЕГО =================
+
+@dp.message(Command("newgame"))
+async def cmd_newgame(message: Message):
+    if not await is_admin(message.from_user.id):
+        await message.answer("⛔ Ведущим может быть только администратор чата.")
+        return
+
+    if game.status != "IDLE":
+        await message.answer("Игра уже идет. Чтобы сбросить её, используйте /stopgame.")
+        return
+
+    game.reset()
+    game.status = "REGISTRATION"
+    game.host_id = message.from_user.id
+
+    me = await bot.get_me()
+    join_url = f"https://t.me/{me.username}?start=join"
+
+    join_kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="💍 Участвовать в игре", url=join_url)]]
+    )
+    host_kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="▶️ Начать игру", callback_data="host_start_game")]]
+    )
+
+    await safe_send(
+        GAME_CHAT_ID,
+        "💍 <b>Объявлен набор на игру «Жених»!</b>\n\n"
+        "Нажмите кнопку ниже и затем «Запустить» (Start) в личке с ботом, чтобы присоединиться анонимно.",
+        reply_markup=join_kb,
+    )
+    await safe_send(
+        game.host_id,
+        "🎙 Вы назначены <b>Ведущим</b>.\n"
+        "Набор игроков открыт в чате. Когда наберется минимум 3 игрока, нажмите кнопку ниже.",
+        reply_markup=host_kb,
+    )
+    if message.chat.id != game.host_id:
+        await message.answer("Набор запущен! Управление игрой отправлено вам в личные сообщения.")
+
+
+@dp.message(Command("stopgame"))
+async def cmd_stopgame(message: Message):
+    if game.status == "IDLE":
+        await message.answer("Сейчас нет активной игры.")
+        return
+    if message.from_user.id != game.host_id and not await is_admin(message.from_user.id):
+        await message.answer("⛔ Остановить игру может только ведущий или администратор.")
+        return
+
+    game.reset()
+    await safe_send(GAME_CHAT_ID, "🛑 Игра «Жених» была остановлена.")
+    await message.answer("Игра полностью сброшена.")
+
+
+# ================= РЕГИСТРАЦИЯ ИГРОКОВ =================
+
+@dp.message(CommandStart())
+async def cmd_start(message: Message, command: CommandObject):
+    if command.args == "join":
+        if game.status != "REGISTRATION":
+            await message.answer("Сейчас набор в игру не открыт.")
+            return
+
+        uid = message.from_user.id
+        if uid == game.host_id:
+            await message.answer("Вы ведущий и не можете участвовать как игрок.")
+            return
+
+        if uid in game.players:
+            await message.answer("Вы уже зарегистрированы в игре. Ожидайте старта!")
+            return
+
+        player = Player(
+            user_id=uid,
+            name=message.from_user.full_name,
+            username=message.from_user.username,
+        )
+        game.players[uid] = player
+
+        await message.answer("✅ Вы успешно зарегистрированы! Ждите распределения ролей от ведущего.")
+        await safe_send(
+            game.host_id,
+            f"➕ Новый игрок: {player.display()}\nВсего игроков: {len(game.players)}",
+        )
+    else:
+        await message.answer(
+            "Привет! Это бот для анонимной игры «Жених».\n"
+            "Администратор чата может запустить набор командой /newgame."
+        )
+
+
+# ================= ЗАПУСК ИГРЫ =================
+
+@dp.callback_query(F.data == "host_start_game")
+async def cb_start_game(callback: CallbackQuery):
+    if callback.from_user.id != game.host_id:
+        await callback.answer("Только ведущий может начать игру.", show_alert=True)
+        return
+    if game.status != "REGISTRATION":
+        await callback.answer("Игра уже запущена или отменена.", show_alert=True)
+        return
+    if len(game.players) < 3:
+        await callback.answer("Нужно минимум 3 игрока (1 жених и 2 невесты).", show_alert=True)
+        return
+
+    player_ids = list(game.players.keys())
+    random.shuffle(player_ids)
+
+    game.groom_id = player_ids[0]
+    bride_ids = player_ids[1:]
+
+    for idx, b_id in enumerate(bride_ids, start=1):
+        game.active_brides[idx] = b_id
+
+    game.round_num = 1
+    game.status = "WAIT_QUESTION"
+
+    groom = game.players[game.groom_id]
+    roster_lines = [f"🤵 <b>Жених:</b> {groom.display()}\n", "👰 <b>Невесты:</b>"]
+    for num, b_id in game.active_brides.items():
+        roster_lines.append(f"Невеста {num} — {game.players[b_id].display()}")
+
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await safe_send(
+        game.host_id,
+        "🎲 <b>Роли распределены!</b>\n\n" + "\n".join(roster_lines) + "\n\nЖдём первый вопрос от жениха.",
+    )
+
+    await safe_send(
+        game.groom_id,
+        f"🤵 <b>Вы — Жених!</b>\n"
+        f"В игре участвуют {len(game.active_brides)} невест.\n\n"
+        f"Напишите ваш вопрос для 1-го раунда (его сначала увидит ведущий, а затем разошлет невестам):",
+    )
+
+    for num, b_id in game.active_brides.items():
+        await safe_send(
+            b_id,
+            f"👰 <b>Вы — Невеста {num}!</b>\n"
+            f"Ваша личность скрыта. Ожидайте вопрос от жениха — на ответ будет даваться ровно 2 минуты.",
+        )
+
+    await safe_send(
+        GAME_CHAT_ID,
+        f"🔔 <b>Игра «Жених» началась!</b>\n"
+        f"Роли розданы в личные сообщения: 1 жених и {len(game.active_brides)} невест.\n"
+        f"Ждём первый вопрос от жениха...",
+    )
+    await callback.answer()
+
+
+# ================= ВОПРОС ЖЕНИХА И МОДЕРАЦИЯ ВЕДУЩЕГО =================
+
+@dp.message(F.chat.type == "private", F.text)
+async def handle_private_messages(message: Message):
+    uid = message.from_user.id
+
+    # 1. Жених присылает вопрос
+    if game.status == "WAIT_QUESTION" and uid == game.groom_id:
+        game.current_question = message.text.strip()
+        game.status = "WAIT_HOST_APPROVE_Q"
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📤 Разослать невестам", callback_data="host_approve_q")],
+                [InlineKeyboardButton(text="❌ Отклонить (новый вопрос)", callback_data="host_reject_q")],
+            ]
+        )
+        await message.answer("✅ Вопрос отправлен ведущему.")
+        await safe_send(
+            game.host_id,
+            f"❓ <b>Раунд {game.round_num}. Жених прислал вопрос:</b>\n\n{html.escape(game.current_question)}",
+            reply_markup=kb,
+        )
+        return
+
+    # 2. Невеста присылает ответ
+    if game.status == "WAIT_ANSWERS":
+        bride_num = game.get_bride_number(uid)
+        if bride_num is not None:
+            if bride_num in game.answers:
+                await message.answer("Вы уже отправили ответ в этом раунде. Ожидайте остальных.")
+                return
+
+            game.answers[bride_num] = message.text.strip()
+            await message.answer("✅ Ваш ответ принят!")
+
+            bride_player = game.players[uid]
+            await safe_send(
+                game.host_id,
+                f"📩 Ответ от <b>Невесты {bride_num}</b> ({bride_player.display()}):\n"
+                f"{html.escape(game.answers[bride_num])}\n\n"
+                f"Ответили: {len(game.answers)}/{len(game.active_brides)}",
+            )
+
+            if len(game.answers) == len(game.active_brides):
+                if game.timer_task and not game.timer_task.done():
+                    game.timer_task.cancel()
+                await finish_answering_phase(timeout=False)
+            return
+
+
+@dp.callback_query(F.data == "host_reject_q")
+async def cb_reject_question(callback: CallbackQuery):
+    if callback.from_user.id != game.host_id or game.status != "WAIT_HOST_APPROVE_Q":
+        await callback.answer("Действие недоступно.", show_alert=True)
+        return
+
+    game.status = "WAIT_QUESTION"
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await safe_send(game.host_id, "Вопрос отклонен. Запрошен новый вопрос у жениха.")
+    await safe_send(game.groom_id, "❌ Ведущий попросил изменить вопрос. Напишите другой вариант:")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "host_approve_q")
+async def cb_approve_question(callback: CallbackQuery):
+    if callback.from_user.id != game.host_id or game.status != "WAIT_HOST_APPROVE_Q":
+        await callback.answer("Действие недоступно.", show_alert=True)
+        return
+
+    game.status = "WAIT_ANSWERS"
+    game.answers.clear()
+    current_round = game.round_num
+
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await safe_send(game.host_id, f"📤 Вопрос разослан невестам. Таймер запущен ({ANSWER_TIMEOUT_SECONDS} сек).")
+
+    for num, b_id in game.active_brides.items():
+        await safe_send(
+            b_id,
+            f"❓ <b>Вопрос от жениха (Раунд {current_round}):</b>\n\n"
+            f"{html.escape(game.current_question)}\n\n"
+            f"⏳ У вас есть ровно <b>2 минуты</b>. Напишите ваш ответ в этот чат!\n"
+            f"Не ответившие вовремя выбывают автоматически.",
+        )
+
+    await safe_send(
+        GAME_CHAT_ID,
+        f"❓ <b>Раунд {current_round}:</b> вопрос разослан невестам!\n"
+        f"⏳ На ответ дается 2 минуты.",
+    )
+
+    game.timer_task = asyncio.create_task(answer_timer(current_round))
+    await callback.answer()
+
+
+# ================= ТАЙМЕР И АВТОКИК =================
+
+async def answer_timer(expected_round: int):
+    try:
+        await asyncio.sleep(ANSWER_TIMEOUT_SECONDS)
+        if game.status == "WAIT_ANSWERS" and game.round_num == expected_round:
+            await finish_answering_phase(timeout=True)
+    except asyncio.CancelledError:
+        pass
+
+
+async def finish_answering_phase(timeout: bool):
+    missing_nums = [num for num in list(game.active_brides.keys()) if num not in game.answers]
+    kicked_public = []
+    kicked_host = []
+
+    for num in missing_nums:
+        b_id = game.active_brides.pop(num)
+        player = game.players[b_id]
+        game.add_elimination_record(num, player, "не ответила (автокик)")
+        kicked_public.append(f"Невеста {num}")
+        kicked_host.append(f"Невеста {num} ({player.display()})")
+        await safe_send(b_id, "⏰ Время вышло! Вы не успели ответить за 2 минуты и выбываете из игры (автокик).")
+
+    if kicked_public:
+        await safe_send(
+            GAME_CHAT_ID,
+            f"⏰ <b>Автокик за пропуск ответа (2 минуты):</b> {', '.join(kicked_public)}.\n"
+            f"Личности будут раскрыты в финале игры.",
+        )
+        await safe_send(game.host_id, f"⏰ Автокик не ответивших: {', '.join(kicked_host)}")
+
+    if len(game.active_brides) == 0:
+        report = build_history_report()
+        text = f"💔 Все оставшиеся невесты выбыли по таймеру. Игра завершена без победителя.\n\n{report}"
+        await safe_send(GAME_CHAT_ID, text)
+        await safe_send(game.host_id, text)
+        game.reset()
+        return
+
+    if len(game.active_brides) == 1:
+        await announce_winner()
+        return
+
+    game.status = "WAIT_HOST_SEND_LIST"
+    lines = [f"📝 <b>Список ответов (Раунд {game.round_num}):</b>\n"]
+    for num in sorted(game.active_brides.keys()):
+        lines.append(f"Невеста {num} — {html.escape(game.answers[num])}")
+
+    formatted_list = "\n".join(lines)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="📨 Отправить список жениху", callback_data="host_send_list")]]
+    )
+
+    reason = "Время вышло." if timeout else "Все невесты ответили!"
+    await safe_send(game.host_id, f"{reason}\n\n{formatted_list}", reply_markup=kb)
+
+
+# ================= ВЫБОР ЖЕНИХА (КИК) =================
+
+@dp.callback_query(F.data == "host_send_list")
+async def cb_send_list_to_groom(callback: CallbackQuery):
+    if callback.from_user.id != game.host_id or game.status != "WAIT_HOST_SEND_LIST":
+        await callback.answer("Действие недоступно.", show_alert=True)
+        return
+
+    game.status = "WAIT_KICK"
+    await callback.message.edit_reply_markup(reply_markup=None)
+
+    lines = [f"📝 <b>Ответы невест (Раунд {game.round_num}):</b>\n"]
+    buttons = []
+    for num in sorted(game.active_brides.keys()):
+        lines.append(f"Невеста {num} — {html.escape(game.answers[num])}")
+        buttons.append([InlineKeyboardButton(text=f"❌ Кикнуть Невесту {num}", callback_data=f"kick:{num}")])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+
+    await safe_send(
+        game.groom_id,
+        "\n".join(lines) + "\n\nВыберите, какую невесту исключить в этом раунде:",
+        reply_markup=kb,
+    )
+    await safe_send(game.host_id, "📨 Анонимный список отправлен жениху. Ждём его выбор.")
+    await safe_send(GAME_CHAT_ID, "📨 Ответы переданы жениху. Ждём, кого он исключит...")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("kick:"))
+async def cb_groom_kick(callback: CallbackQuery):
+    if callback.from_user.id != game.groom_id or game.status != "WAIT_KICK":
+        await callback.answer("Сейчас нельзя сделать выбор.", show_alert=True)
+        return
+
+    bride_num = int(callback.data.split(":")[1])
+    if bride_num not in game.active_brides:
+        await callback.answer("Эта невеста уже выбыла.", show_alert=True)
+        return
+
+    kicked_id = game.active_brides.pop(bride_num)
+    kicked_player = game.players[kicked_id]
+    kicked_answer = game.answers.get(bride_num, "нет ответа")
+
+    game.add_elimination_record(bride_num, kicked_player, kicked_answer)
+
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await safe_send(kicked_id, "💔 Жених исключил вас в этом раунде. Спасибо за участие!")
+
+    # В общий чат личность НЕ раскрывается до финала
+    await safe_send(
+        GAME_CHAT_ID,
+        f"💔 <b>Жених сделал выбор!</b>\nИгру покидает <b>Невеста {bride_num}</b>. Осталось невест: {len(game.active_brides)}.",
+    )
+    await safe_send(
+        game.host_id,
+        f"💔 Жених кикнул Невесту {bride_num} ({kicked_player.display()}). Осталось невест: {len(game.active_brides)}.",
+    )
+
+    if len(game.active_brides) == 1:
+        await announce_winner()
+    else:
+        game.round_num += 1
+        game.status = "WAIT_QUESTION"
+        await safe_send(
+            game.groom_id,
+            f"✅ Невеста {bride_num} исключена. Осталось невест: {len(game.active_brides)}.\n\n"
+            f"Напишите вопрос для {game.round_num}-го раунда:",
+        )
+
+    await callback.answer()
+
+
+# ================= ФИНАЛ И ПОЛНЫЙ ОТЧЕТ =================
+
+def build_history_report() -> str:
+    blocks = []
+    for rec in game.history:
+        block = f"<b>Вопрос:</b> {rec.question}\n" + "\n".join(rec.eliminated)
+        blocks.append(block)
+    return "\n\n".join(blocks)
+
+
+async def announce_winner():
+    winner_num, winner_id = next(iter(game.active_brides.items()))
+    winner = game.players[winner_id]
+    groom = game.players[game.groom_id]
+
+    report = build_history_report()
+    final_text = (
+        f"🎉 <b>ИГРА ОКОНЧЕНА! ПОЛНЫЙ ОТЧЕТ:</b>\n\n"
+        f"{report}\n\n"
+        f"💍 <b>Сегодня {winner.display()} выходит замуж за {groom.display()}!</b>"
+    )
+
+    await safe_send(GAME_CHAT_ID, final_text)
+    await safe_send(game.host_id, final_text)
+    await safe_send(game.groom_id, f"🎉 Поздравляем! Ваша избранница — {winner.display()} (Невеста {winner_num})!")
+    await safe_send(winner_id, f"🎉 Поздравляем! Вы победили! Женихом был {groom.display()}!")
+
+    game.reset()
+
+
+async def main():
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
